@@ -183,6 +183,25 @@ and the OpenAPI 3 document at `/openapi.yaml`. All endpoints except `/health` ne
 | `GET /api/v1/timeline?period=24h&bucket=hour` | requests/errors/latency per `minute`, `hour` or `day` |
 | `GET /api/v1/requests?status=5xx&caller=&before_id=` | latest requests (keyset pagination) |
 | `GET /api/v1/rate-limits` | latest quota per caller and resource, most exhausted first |
+| `GET /api/v1/flows?period=24h` | requests grouped as calling host → user agent → endpoint family |
+| `GET /api/v1/map.svg?period=24h&theme=auto` | the same flows drawn as an SVG flow (Sankey) diagram — see below |
+
+### Flow map
+
+`/api/v1/map.svg` draws the period's traffic as a flow diagram: **calling hosts** on the left
+(named after the allow-list host name their address resolved from, so `vinhedo4.example.com`
+shows as `vinhedo4`), their **user agents** in the middle and the **GitHub endpoint families**
+they reached on the right (`/repos/*/pulls`, `/graphql`, `/user`…). Ribbon width is the number
+of requests, ribbon colour the calling host, and bars with 5% or more 4xx/5xx responses carry a ⚠.
+Each column keeps its busiest rows (7 hosts, 8 agents, 10 endpoints) and folds the rest into
+`other`; hovering a ribbon or bar shows its counts.
+
+![Flow map example](docs/images/flow-map.png)
+
+Options: `theme=auto|light|dark`, `animate=false` (no moving dots; they are also hidden for
+viewers who prefer reduced motion) and `transparent=true` (no background). The image is
+pure SVG (no scripts, no external references) and is cached for 60 seconds per combination.
+The JSON behind it is `/api/v1/flows`.
 
 A ready-made Projects Monitor client is in
 [`integrations/projects-monitor`](integrations/projects-monitor) (same pattern as

@@ -59,3 +59,48 @@ func TestSwaggerPageLinksIcons(t *testing.T) {
 		}
 	}
 }
+
+func TestFlowMapNeedsTheToken(t *testing.T) {
+	rec := httptest.NewRecorder()
+	newTestAPI().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/map.svg", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+}
+
+func TestFlowMapRejectsABadPeriod(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/map.svg?period=1y", nil)
+	req.Header.Set("Authorization", "Bearer token")
+	rec := httptest.NewRecorder()
+	newTestAPI().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+}
+
+func TestFlowMapServesTheCachedSVG(t *testing.T) {
+	a := newTestAPI() // no store: a cache miss would panic
+	a.mapCache["7d|dark|true|false"] = cachedMap{body: []byte("<svg>cached</svg>"), expires: time.Now().Add(time.Minute)}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/map.svg?period=7d&theme=dark", nil)
+	req.Header.Set("Authorization", "Bearer token")
+	rec := httptest.NewRecorder()
+	a.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "<svg>cached</svg>" {
+		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
+	}
+	h := rec.Header()
+	if h.Get("Content-Type") != "image/svg+xml; charset=utf-8" || h.Get("Cache-Control") != "private, max-age=60" {
+		t.Errorf("headers = %v", h)
+	}
+	if !strings.Contains(h.Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Errorf("missing CSP: %v", h)
+	}
+}
+
+func TestThousands(t *testing.T) {
+	for in, want := range map[int64]string{0: "0", 999: "999", 1000: "1,000", 1234567: "1,234,567"} {
+		if got := thousands(in); got != want {
+			t.Errorf("thousands(%d) = %q, want %q", in, got, want)
+		}
+	}
+}

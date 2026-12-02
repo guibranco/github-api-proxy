@@ -187,6 +187,64 @@ paths:
                       data: { type: array, items: { $ref: "#/components/schemas/RateLimit" } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/flows:
+    get:
+      tags: [Stats]
+      summary: Traffic as host → user agent → endpoint flows (the flow map's data)
+      description: |
+        Groups the period's requests by calling host (the allow-list host name the address
+        resolved from, else the address), user-agent product (`gstraccini-bot/2.3` → `gstraccini-bot`)
+        and endpoint family (`/repos/{owner}/{repo}/pulls/{id}` → `/repos/*/pulls`).
+        Requests refused by the allow-list are left out.
+      parameters:
+        - { $ref: "#/components/parameters/period" }
+      responses:
+        "200":
+          description: Flows
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: array, items: { $ref: "#/components/schemas/Flow" } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/v1/map.svg:
+    get:
+      tags: [Stats]
+      summary: Flow map of the traffic as an SVG image
+      description: |
+        A Sankey-style diagram of `/api/v1/flows`: calling hosts on the left, user agents in the
+        middle, GitHub endpoint families on the right. Ribbon width is the number of requests and
+        its colour the calling host; bars with 5% or more errors are marked ⚠. Each column keeps
+        its busiest rows and folds the rest into `other`. The SVG has no scripts or external
+        references; rendered maps are reused for 60 seconds per period, theme and options.
+      parameters:
+        - { $ref: "#/components/parameters/period" }
+        - name: theme
+          in: query
+          description: "`auto` follows the viewer's prefers-color-scheme"
+          schema: { type: string, enum: [auto, light, dark], default: auto }
+        - name: animate
+          in: query
+          description: Dots moving along the busiest flows (hidden when the viewer prefers reduced motion)
+          schema: { type: boolean, default: true }
+        - name: transparent
+          in: query
+          description: Leave out the background, for pages that supply their own
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The flow map
+          content:
+            image/svg+xml:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 components:
   securitySchemes:
     bearerAuth:
@@ -341,6 +399,14 @@ components:
         rate_limit_reset: { type: string, format: date-time, nullable: true }
         github_request_id: { type: string, nullable: true }
         error: { type: string, nullable: true }
+    Flow:
+      type: object
+      properties:
+        source: { type: string, description: "Allow-list host name, localhost, or the client address", example: node1.example.com }
+        agent: { type: string, description: User-Agent product name, example: gstraccini-bot }
+        destination: { type: string, description: Endpoint family, example: "/repos/*/pulls" }
+        requests: { type: integer }
+        errors: { type: integer, description: Responses with status 400 or above }
     RateLimit:
       type: object
       properties:

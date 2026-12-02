@@ -113,3 +113,24 @@ func TestSplitComments(t *testing.T) {
 		}
 	}
 }
+
+func TestLabel(t *testing.T) {
+	dns := fakeResolver{"node1.example.com": {"192.0.2.10", "2603:c020::1"}}
+	a := New(func(context.Context) (string, error) { return "node1.example.com, 198.51.100.0/24", nil }, dns, quiet)
+	if err := a.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		"192.0.2.10":     "node1.example.com",
+		"2603:c020::1":   "node1.example.com",
+		"198.51.100.7":   "198.51.100.7",
+		"127.0.0.1":      "localhost",
+		"::1":            "localhost",
+		"not-an-address": "not-an-address",
+	}
+	for ip, want := range cases {
+		if got := a.Label(ip); got != want {
+			t.Errorf("Label(%q) = %q, want %q", ip, got, want)
+		}
+	}
+}

@@ -172,6 +172,37 @@ func (a *AllowList) Allowed(ip string) bool {
 	return false
 }
 
+// Label names an address for dashboards: the allow-list host name it
+// resolved from (e.g. node1.example.com), "localhost" for loopback, or the
+// address itself when it matched only an IP or CIDR entry.
+func (a *AllowList) Label(ip string) string {
+	ip = strings.TrimSpace(ip)
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return ip
+	}
+	for _, n := range loopback {
+		if n.Contains(parsed) {
+			return "localhost"
+		}
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	names := make([]string, 0, len(a.hosts))
+	for host := range a.hosts {
+		names = append(names, host)
+	}
+	sort.Strings(names) // deterministic when two names share an address
+	for _, host := range names {
+		for _, n := range a.hosts[host] {
+			if n.Contains(parsed) {
+				return host
+			}
+		}
+	}
+	return ip
+}
+
 // Middleware rejects requests from addresses outside the allow-list with a
 // GitHub-style 403. clientIP extracts the real caller (honouring X-Forwarded-For
 // only from trusted proxies); exempt paths (e.g. /health) skip the check.
