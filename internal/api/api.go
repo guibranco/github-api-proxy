@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/guibranco/github-api-proxy/internal/flowmap"
 	"github.com/guibranco/github-api-proxy/internal/store"
 )
 
@@ -106,6 +108,21 @@ type AllowListStatus interface {
 	Status() (allowAll bool, networks int)
 }
 
+// SourceLabeler names a client address for the flow map (the allow-list host
+// name it resolved from); the allow-list implements it.
+type SourceLabeler interface {
+	Label(ip string) string
+}
+
+// mapCacheTTL is how long a rendered flow map is reused for the same period
+// and theme, so dashboard refreshes do not re-run the aggregate query.
+const mapCacheTTL = time.Minute
+
+type cachedMap struct {
+	body    []byte
+	expires time.Time
+}
+
 // API is the admin/stats HTTP handler.
 type API struct {
 	store     *store.Store
@@ -116,12 +133,16 @@ type API struct {
 	allowList AllowListStatus
 	spec      []byte
 	mux       *http.ServeMux
+
+	mapMu    sync.Mutex
+	mapCache map[string]cachedMap
 }
 
 // New builds the handler.
 func New(s *store.Store, token, version string, started time.Time, allowList AllowListStatus, log *slog.Logger) *API {
 	a := &API{store: s, token: token, version: version, started: started, allowList: allowList, log: log,
-		spec: []byte(strings.Replace(openAPISpec, "{{VERSION}}", version, 1)), mux: http.NewServeMux()}
+		spec: []byte(strings.Replace(openAPISpec, "{{VERSION}}", version, 1)), mux: http.NewServeMux(),
+		mapCache: map[string]cachedMap{}}
 	a.mux.HandleFunc("GET /health", a.health)
 	a.mux.HandleFunc("GET /openapi.yaml", a.openAPI)
 	a.mux.HandleFunc("GET /favicon.ico", staticAsset("image/x-icon", faviconICO))
@@ -139,6 +160,8 @@ func New(s *store.Store, token, version string, started time.Time, allowList All
 	a.mux.HandleFunc("GET /api/v1/timeline", a.auth(a.timeline))
 	a.mux.HandleFunc("GET /api/v1/requests", a.auth(a.requests))
 	a.mux.HandleFunc("GET /api/v1/rate-limits", a.auth(a.rateLimits))
+	a.mux.HandleFunc("GET /api/v1/flows", a.auth(a.flowsJSON))
+	a.mux.HandleFunc("GET /api/v1/map.svg", a.auth(a.flowMap))
 	return a
 }
 
@@ -319,6 +342,108 @@ func (a *API) rateLimits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"since": since, "data": data})
+}
+
+// flows reads the period's traffic and reduces it to host → agent → endpoint
+// flows: addresses become allow-list host names, user agents their product
+// name and routes their endpoint family.
+func (a *API) flows(r *http.Request, since time.Time) ([]flowmap.Flow, error) {
+	rows, err := a.store.Flows(r.Context(), since)
+	if err != nil {
+		return nil, err
+	}
+	labeler, _ := a.allowList.(SourceLabeler)
+	type key struct{ s, a, d string }
+	merged := map[key]int{}
+	out := []flowmap.Flow{}
+	for _, row := range rows {
+		src := row.ClientIP
+		if labeler != nil {
+			src = labeler.Label(src)
+		}
+		k := key{src, flowmap.AgentName(row.UserAgent), flowmap.Destination(row.Route)}
+		if i, ok := merged[k]; ok {
+			out[i].Requests += row.Requests
+			out[i].Errors += row.Errors
+			continue
+		}
+		merged[k] = len(out)
+		out = append(out, flowmap.Flow{Source: k.s, Agent: k.a, Destination: k.d, Requests: row.Requests, Errors: row.Errors})
+	}
+	return out, nil
+}
+
+func (a *API) flowsJSON(w http.ResponseWriter, r *http.Request) {
+	a.withPeriod(w, r, func(since time.Time) (any, error) { return a.flows(r, since) })
+}
+
+// flowMap renders the period's flows as an SVG flow diagram.
+// ?period=24h&theme=auto|light|dark&animate=true&transparent=false
+func (a *API) flowMap(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	since, ok := period(r)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid period: use e.g. 90m, 24h or 7d (max 90d)"})
+		return
+	}
+	theme := q.Get("theme")
+	if theme != "light" && theme != "dark" {
+		theme = "auto"
+	}
+	animate := q.Get("animate") != "false"
+	transparent := q.Get("transparent") == "true"
+	label := strings.TrimSpace(q.Get("period"))
+	if label == "" {
+		label = "24h"
+	}
+	key := label + "|" + theme + "|" + strconv.FormatBool(animate) + "|" + strconv.FormatBool(transparent)
+
+	a.mapMu.Lock()
+	hit, cached := a.mapCache[key]
+	a.mapMu.Unlock()
+	if !cached || time.Now().After(hit.expires) {
+		flows, err := a.flows(r, since)
+		if err != nil {
+			a.log.Error("Stats query failed", "category", "api", "path", r.URL.Path, "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "query failed"})
+			return
+		}
+		var total int64
+		for _, f := range flows {
+			total += f.Requests
+		}
+		body := flowmap.Render(flows, flowmap.Options{
+			Title:       "GitHub API traffic",
+			Subtitle:    "Last " + label + " · " + thousands(total) + " requests · rendered " + time.Now().UTC().Format("2006-01-02 15:04") + " UTC",
+			Theme:       theme,
+			Animate:     animate,
+			Transparent: transparent,
+		})
+		hit = cachedMap{body: body, expires: time.Now().Add(mapCacheTTL)}
+		a.mapMu.Lock()
+		for k, v := range a.mapCache { // drop stale entries; the key space is tiny anyway
+			if time.Now().After(v.expires) {
+				delete(a.mapCache, k)
+			}
+		}
+		a.mapCache[key] = hit
+		a.mapMu.Unlock()
+	}
+
+	h := w.Header()
+	h.Set("Content-Type", "image/svg+xml; charset=utf-8")
+	h.Set("Cache-Control", "private, max-age=60")
+	// The SVG carries no scripts or external references; keep it that way if it is opened directly.
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	_, _ = w.Write(hit.body)
+}
+
+func thousands(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

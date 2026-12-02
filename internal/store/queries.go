@@ -423,3 +423,44 @@ func ptrI(n sql.NullInt64) *int64 {
 func round1(f float64) float64 {
 	return float64(int64(f*10+0.5)) / 10
 }
+
+// FlowRow is one caller address, user agent and route with its request count,
+// the raw material of the flow map.
+type FlowRow struct {
+	ClientIP  string `json:"client_ip"`
+	UserAgent string `json:"user_agent"`
+	Route     string `json:"route"`
+	Requests  int64  `json:"requests"`
+	Errors    int64  `json:"errors"`
+}
+
+// maxFlowRows caps the groups read for the flow map; the map folds the long
+// tail into "other" anyway.
+const maxFlowRows = 5000
+
+// Flows groups the period's requests by caller address, user agent and
+// route, busiest first. Requests refused by the allow-list never reached
+// GitHub and are left out.
+func (s *Store) Flows(ctx context.Context, since time.Time) ([]FlowRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT r.client_ip, COALESCE(r.user_agent, ''), r.route,
+			COUNT(*), SUM(r.status >= 400)
+		FROM github_proxy_requests r
+		WHERE r.requested_at >= ? AND (r.error IS NULL OR r.error <> ?)
+		GROUP BY r.client_ip, r.user_agent, r.route
+		ORDER BY COUNT(*) DESC LIMIT ?`, since, BlockedError, maxFlowRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []FlowRow{}
+	for rows.Next() {
+		var f FlowRow
+		var errs sql.NullInt64
+		if err := rows.Scan(&f.ClientIP, &f.UserAgent, &f.Route, &f.Requests, &errs); err != nil {
+			return nil, err
+		}
+		f.Errors = errs.Int64
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
